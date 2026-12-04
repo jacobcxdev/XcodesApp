@@ -17,12 +17,12 @@ struct PlatformsView: View {
  
     var body: some View {
         
-        let builds = xcode.sdks?.allBuilds
-        let availableRuntimes = (builds?.flatMap { sdkBuild in
+        let builds = xcode.platformSDKBuilds
+        let availableRuntimes = builds.flatMap { sdkBuild in
             appState.downloadableRuntimes.filter {
                 $0.sdkBuildUpdate?.contains(sdkBuild) ?? false
             }
-        } ?? []).removingReleaseCandidateDisplayDuplicates(installedRuntimes: appState.installedRuntimes)
+        }.removingReleaseCandidateDisplayDuplicates(installedRuntimes: appState.installedRuntimes)
 
         let availableVariants = ArchitectureVariant.allCases.filter { variant in
             availableRuntimes.contains { $0.supports(variant) }
@@ -32,14 +32,20 @@ struct PlatformsView: View {
             guard !(runtime.architectures?.isEmpty ?? true), let displayedVariant else { return true }
             return runtime.supports(displayedVariant)
         }
+        // iOS, watchOS, visionOS, tvOS; newest version first within a platform
+        .sorted { lhs, rhs in
+            if lhs.platform.displayOrder != rhs.platform.displayOrder {
+                return lhs.platform.displayOrder < rhs.platform.displayOrder
+            }
+            return lhs.simulatorVersion.version.localizedStandardCompare(rhs.simulatorVersion.version) == .orderedDescending
+        }
         
-        VStack {
-            HStack {
+        VStack(spacing: 8) {
+            HStack(spacing: 8) {
                 Text("Platforms")
                     .font(.title3)
                     .frame(maxWidth: .infinity, alignment: .leading)
                 if availableVariants.count > 1 {
-                    Spacer()
                     Picker("Architecture", selection: $selectedVariant) {
                         ForEach(availableVariants, id: \.self) { arch in
                             Label(variantLabel(for: arch), systemImage: arch.iconName)
@@ -68,7 +74,7 @@ struct PlatformsView: View {
             ForEach(runtimes, id: \.identifier) { runtime in
                 runtimeView(runtime: runtime)
                     .frame(minWidth: 200)
-                    .padding()
+                    .padding(12)
                     .background(.quinary)
                     .clipShape(RoundedRectangle(cornerRadius: 5, style: .continuous))
             }
@@ -94,8 +100,13 @@ struct PlatformsView: View {
 
                 pathIfAvailable(xcode: xcode, runtime: runtime)
 
-                if runtime.installState == .notInstalled,
-                   appState.runtimeInstallPath(xcode: xcode, runtime: runtime) == nil {
+                if let installedRuntime = appState.installedPlatformRuntime(runtime: runtime) {
+                    Button("Uninstall", role: .destructive) {
+                        appState.presentedAlert = .deletePlatform(runtime: installedRuntime)
+                    }
+                    .accessibilityValue(runtime.visibleIdentifier)
+                    .help("Alert.DeletePlatform.PrimaryButton")
+                } else if runtime.installState == .notInstalled {
                     DownloadRuntimeButton(runtime: runtime)
                 }
             }
@@ -108,19 +119,20 @@ struct PlatformsView: View {
 
                 Spacer()
                 Text(runtime.downloadFileSizeString)
-                    .font(.subheadline)
+                    .font(.subheadline.monospacedDigit())
                     .foregroundStyle(.secondary)
                     .fixedSize()
             }
-			  
-			  if case let .installing(installationStep) = runtime.installState {
-				  HStack(alignment: .top, spacing: 5){
-					  RuntimeInstallationStepDetailView(installationStep: installationStep)
-						  .fixedSize(horizontal: false, vertical: true)
-					  Spacer()
-					  CancelRuntimeInstallButton(runtime: runtime)
-				  }
-			  }
+
+            if case let .installing(installationStep) = runtime.installState {
+                HStack(alignment: .top, spacing: 8) {
+                    RuntimeInstallationStepDetailView(installationStep: installationStep)
+                        .fixedSize(horizontal: false, vertical: true)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    CancelRuntimeInstallButton(runtime: runtime)
+                        .fixedSize()
+                }
+            }
         }
     }
     

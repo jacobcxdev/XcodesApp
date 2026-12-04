@@ -115,20 +115,22 @@ class ObservableUpdater: ObservableObject {
             \.automaticallyChecksForUpdates, 
             options: [.initial, .new, .old],
             changeHandler: { [weak self] _, change in
-                guard change.newValue != change.oldValue else { return }
+                // Use the observed value: the updater's properties are main actor-isolated and this handler isn't
+                guard change.newValue != change.oldValue, let automaticallyChecksForUpdates = change.newValue else { return }
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.automaticallyChecksForUpdates = self.updater.automaticallyChecksForUpdates
+                    self.automaticallyChecksForUpdates = automaticallyChecksForUpdates
                 }
             }
         )
         lastUpdateCheckDateObservation = updater.observe(
             \.lastUpdateCheckDate, 
             options: [.initial, .new, .old],
-            changeHandler: { [weak self] _, _ in
+            changeHandler: { [weak self] _, change in
+                let lastUpdateCheckDate = change.newValue ?? nil
                 Task { @MainActor [weak self] in
                     guard let self else { return }
-                    self.lastUpdateCheckDate = self.updater.lastUpdateCheckDate
+                    self.lastUpdateCheckDate = lastUpdateCheckDate
                 }
             }
         )

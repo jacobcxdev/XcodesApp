@@ -220,7 +220,7 @@ extension AppState {
             for: runtime,
             destinationDirectory: .xcodesApplicationSupport,
             downloader: downloader
-        ) { progress in
+        ) { [weak self] progress in
             let expectedTaskID = taskID
             Task { @MainActor [weak self] in
                 if let expectedTaskID, self?.runtimeTaskIDs[runtime.identifier] != expectedTaskID {
@@ -303,6 +303,11 @@ extension AppState {
         return Path(url: URL(fileURLWithPath: relativePath.replacingOccurrences(of: "file://", with: "")))
     }
 
+    func installedPlatformRuntime(runtime: DownloadableRuntime) -> InstalledPlatformRuntime? {
+        guard let installedRuntime = coreSimulatorInfo(runtime: runtime) else { return nil }
+        return InstalledPlatformRuntime(runtime: runtime, installedRuntimeUUID: installedRuntime.uuid)
+    }
+
     func coreSimulatorInfo(runtime: DownloadableRuntime) -> CoreSimulatorImage? {
         let runtimeIdentity = RuntimeIdentity(runtime)
         return installedRuntimes.first { installedRuntime in
@@ -348,7 +353,7 @@ extension AppState {
         try await refreshInstalledRuntimes()
     }
 
-    func confirmDeleteRuntime(runtime: InstalledPlatformRuntime) {
+    func confirmDeleteRuntime(runtime: InstalledPlatformRuntime, presentErrorInSettings: Bool = true) {
         deleteRuntimeTask?.cancel()
         let taskID = UUID()
         deleteRuntimeTaskID = taskID
@@ -374,11 +379,52 @@ extension AppState {
                     Logger.appState.error("Error refreshing installed runtimes: \(error.localizedDescription)")
                 }
                 guard self.deleteRuntimeTaskID == taskID else { return }
-                self.presentedPlatformAlert = .generic(
-                    title: "Error",
-                    message: self.runtimeDeletionErrorMessage(deletionError)
-                )
+                self.presentRuntimeDeletionError(deletionError, runtime: runtime, inSettings: presentErrorInSettings)
             }
+        }
+    }
+
+    /// Shows why a platform couldn't be removed. When it failed because no Xcode is active,
+    /// offers to make the newest installed release active and try again.
+    func presentRuntimeDeletionError(_ error: Error, runtime: InstalledPlatformRuntime, inSettings: Bool) {
+        let message = runtimeDeletionErrorMessage(error)
+        if Self.isMissingDeveloperToolError(message) {
+            if inSettings {
+                presentedPlatformAlert = .noActiveXcode(runtime: runtime, xcode: latestInstalledReleaseXcode)
+            } else {
+                presentedAlert = .noActiveXcode(runtime: runtime, xcode: latestInstalledReleaseXcode)
+            }
+        } else if inSettings {
+            presentedPlatformAlert = .generic(title: "Error", message: message)
+        } else {
+            presentedAlert = .generic(title: "Error", message: message)
+        }
+    }
+
+    /// `xcrun` reports this when the active developer directory is the Command Line Tools,
+    /// which don't include `simctl`.
+    static func isMissingDeveloperToolError(_ message: String) -> Bool {
+        message.contains("unable to find utility") || message.contains("requires Xcode")
+    }
+
+    /// The newest installed Xcode that isn't a beta or release candidate.
+    var latestInstalledReleaseXcode: Xcode? {
+        allXcodes
+            .filter { $0.installState.installed && $0.version.prereleaseIdentifiers.isEmpty }
+            .max { $0.version < $1.version }
+    }
+
+    /// Makes the Xcode active, then tries removing the platform again.
+    func selectXcodeAndDeleteRuntime(xcode: Xcode, runtime: InstalledPlatformRuntime, presentErrorInSettings: Bool) {
+        select(xcode: xcode)
+        // If helper consent is required, the user can retry removal once Xcode is active.
+        guard let selectTask, helperInstallState == .installed else { return }
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            await selectTask.value
+            guard !selectTask.isCancelled,
+                  self.allXcodes.contains(where: { $0.id == xcode.id && $0.selected }) else { return }
+            self.confirmDeleteRuntime(runtime: runtime, presentErrorInSettings: presentErrorInSettings)
         }
     }
 
@@ -416,5 +462,177 @@ private extension CoreSimulatorImage {
                 supportedArchitectures: runtime.supportedArchitectures
             )
         )
+    }
+}
+
+// MARK: - Automatic platform downloads
+
+/// The simulator platforms to download automatically after Xcodes installs an Xcode, as chosen in Settings.
+struct AutoDownloadPlatformsSelection: Equatable {
+    static let defaultsKey = "autoDownloadPlatforms"
+    static let choosablePlatforms: [DownloadableRuntime.Platform] = [.iOS, .watchOS, .visionOS, .tvOS]
+    private static let allToken = "all"
+
+    var isAll: Bool
+    var platforms: Set<DownloadableRuntime.Platform>
+
+    init(isAll: Bool = false, platforms: Set<DownloadableRuntime.Platform> = []) {
+        self.isAll = isAll
+        self.platforms = platforms
+    }
+
+    /// Parses the stored value: "all", or a comma-separated list of platform identifiers.
+    init(rawValue: String) {
+        let components = rawValue.split(separator: ",").map(String.init)
+        self.isAll = components.contains(Self.allToken)
+        self.platforms = Set(components.compactMap(DownloadableRuntime.Platform.init(rawValue:)))
+    }
+
+    var rawValue: String {
+        if isAll { return Self.allToken }
+        return Self.choosablePlatforms.filter(platforms.contains).map(\.rawValue).joined(separator: ",")
+    }
+
+    var isEmpty: Bool {
+        !isAll && platforms.isEmpty
+    }
+
+    func includes(_ platform: DownloadableRuntime.Platform) -> Bool {
+        isAll || platforms.contains(platform)
+    }
+}
+
+extension AppState {
+    /// Picks one runtime per selected platform that matches the Xcode's SDKs and the architecture variant,
+    /// skipping platforms that are already installed or installing.
+    static func runtimesToAutoDownload(
+        sdkBuilds: [String],
+        downloadableRuntimes: [DownloadableRuntime],
+        selection: AutoDownloadPlatformsSelection,
+        variant: ArchitectureVariant,
+        isInstalled: (DownloadableRuntime) -> Bool
+    ) -> [DownloadableRuntime] {
+        guard !selection.isEmpty else { return [] }
+
+        let candidates = downloadableRuntimes.filter { runtime in
+            selection.includes(runtime.platform) &&
+                sdkBuilds.contains { runtime.sdkBuildUpdate?.contains($0) ?? false } &&
+                runtime.supports(variant)
+        }
+
+        var runtimesByPlatform: [DownloadableRuntime.Platform: DownloadableRuntime] = [:]
+        for runtime in candidates {
+            guard let existing = runtimesByPlatform[runtime.platform] else {
+                runtimesByPlatform[runtime.platform] = runtime
+                continue
+            }
+            // Prefer the newest simulator build for the platform
+            if runtime.simulatorVersion.buildUpdate.localizedStandardCompare(existing.simulatorVersion.buildUpdate) == .orderedDescending {
+                runtimesByPlatform[runtime.platform] = runtime
+            }
+        }
+
+        return runtimesByPlatform.values
+            .filter { runtime in
+                if case .installing = runtime.installState { return false }
+                return !isInstalled(runtime)
+            }
+            .sorted { Self.platformOrder($0.platform) < Self.platformOrder($1.platform) }
+    }
+
+    private static func platformOrder(_ platform: DownloadableRuntime.Platform) -> Int {
+        AutoDownloadPlatformsSelection.choosablePlatforms.firstIndex(of: platform) ?? .max
+    }
+
+    /// Downloads the platforms chosen in Settings for an Xcode being installed, in parallel with each
+    /// other and with the Xcode download, the same as pressing several Install buttons in the info pane.
+    func autoDownloadPlatforms(for availableXcode: AvailableXcode) {
+        let selection = AutoDownloadPlatformsSelection(rawValue: Current.defaults.string(forKey: AutoDownloadPlatformsSelection.defaultsKey) ?? "")
+        guard !selection.isEmpty, let sdkBuilds = availableXcode.sdks?.allBuilds, !sdkBuilds.isEmpty else { return }
+
+        let variant = Current.defaults.string(forKey: "selectedRuntimeArchitecture").flatMap(ArchitectureVariant.init(rawValue:)) ?? .defaultForMachine()
+        let runtimes = Self.runtimesToAutoDownload(
+            sdkBuilds: sdkBuilds,
+            downloadableRuntimes: downloadableRuntimes,
+            selection: selection,
+            variant: variant,
+            isInstalled: { self.coreSimulatorInfo(runtime: $0) != nil }
+        )
+        guard !runtimes.isEmpty else { return }
+        Logger.appState.info("Automatically downloading platforms: \(runtimes.map(\.name).joined(separator: ", "))")
+
+        runtimes.forEach(downloadRuntime(runtime:))
+    }
+}
+
+private extension DownloadableRuntime {
+    func supports(_ variant: ArchitectureVariant) -> Bool {
+        guard let architectures, !architectures.isEmpty else { return true }
+        switch variant {
+        case .universal:
+            return architectures.isUniversal
+        case .appleSilicon:
+            return architectures.isAppleSilicon
+        }
+    }
+}
+
+// MARK: - Platforms of an Xcode
+
+extension DownloadableRuntime.Platform {
+    /// The order platforms are listed in: iOS, watchOS, visionOS, tvOS.
+    var displayOrder: Int {
+        switch self {
+        case .iOS: return 0
+        case .watchOS: return 1
+        case .visionOS: return 2
+        case .tvOS: return 3
+        case .macOS: return 4
+        }
+    }
+}
+
+extension AppState {
+    /// Installed simulator runtimes that match this Xcode's SDKs and no other installed Xcode's,
+    /// so they can be offered for removal along with it.
+    func installedRuntimesUsedOnly(by xcode: Xcode) -> [InstalledPlatformRuntime] {
+        func runtimes(matching xcode: Xcode) -> Set<String> {
+            let builds = xcode.platformSDKBuilds
+            return Set(downloadableRuntimes
+                .filter { runtime in builds.contains { runtime.sdkBuildUpdate?.contains($0) ?? false } }
+                .map(\.identifier))
+        }
+
+        let otherInstalledXcodes = allXcodes.filter { $0.id != xcode.id && $0.installState.installed }
+        guard otherInstalledXcodes.allSatisfy({ !$0.platformSDKBuilds.isEmpty }) else { return [] }
+        let usedElsewhere = otherInstalledXcodes.reduce(into: Set<String>()) { $0.formUnion(runtimes(matching: $1)) }
+        let candidates = runtimes(matching: xcode).subtracting(usedElsewhere)
+
+        return installedPlatformRuntimes()
+            .filter { candidates.contains($0.runtime.identifier) }
+            .sorted { ($0.runtime.platform.displayOrder, $0.runtime.name) < ($1.runtime.platform.displayOrder, $1.runtime.name) }
+    }
+
+    /// Uninstalls an Xcode, then removes the given simulator runtimes.
+    @discardableResult
+    func uninstall(xcode: Xcode, removingRuntimes runtimes: [InstalledPlatformRuntime]) -> Task<Void, Never>? {
+        guard let installedPath = xcode.installedPath else { return nil }
+        uninstall(xcode: xcode)
+        guard !runtimes.isEmpty, let removalTask = uninstallTask else { return uninstallTask }
+        return Task { @MainActor [weak self] in
+            await removalTask.value
+            // Failed or cancelled removal leaves the Xcode in the list. Keep its platforms too.
+            guard let self, !Task.isCancelled, !removalTask.isCancelled,
+                  !self.allXcodes.contains(where: { $0.installedPath == installedPath }) else { return }
+            let removableRuntimeIDs = Set(self.installedRuntimesUsedOnly(by: xcode).map(\.id))
+            for runtime in runtimes where removableRuntimeIDs.contains(runtime.id) {
+                do {
+                    try await self.deleteRuntime(runtime: runtime)
+                } catch {
+                    self.presentRuntimeDeletionError(error, runtime: runtime, inSettings: false)
+                    return
+                }
+            }
+        }
     }
 }

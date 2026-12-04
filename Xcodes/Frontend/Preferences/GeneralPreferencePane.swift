@@ -58,6 +58,7 @@ struct GeneralPreferencePane: View {
                 Toggle("TerminateAfterLastWindowClosed", isOn: $appState.terminateAfterLastWindowClosed)
                 Toggle("GroupXcodeVersionsInList", isOn: $appState.enableGroupedXcodeList)
                     .disabled(PreferenceKey.enableGroupedXcodeList.isManaged())
+                Toggle("ShowTags", isOn: $appState.showTags)
             }
             .groupBoxStyle(PreferencesGroupBoxStyle())
         }

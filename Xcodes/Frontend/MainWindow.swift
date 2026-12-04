@@ -5,9 +5,11 @@ import Path
 import Version
 
 struct MainWindow: View {
+    @SwiftUI.Environment(\.openWindow) private var openWindow
     @EnvironmentObject var appState: AppState
     @State private var selectedXcodeID: Xcode.ID?
     @State private var searchText: String = ""
+    @State private var columnVisibility: NavigationSplitViewVisibility = .automatic
     @AppStorage("lastUpdated") private var lastUpdated: Double?
     // These two properties should be per-scene state managed by @SceneStorage property wrappers.
     // There's currently a bug with @SceneStorage on macOS, though, where quitting the app will discard the values, which removes a lot of its utility.
@@ -19,23 +21,45 @@ struct MainWindow: View {
     @AppStorage("isInstalledOnly") private var isInstalledOnly = false
 
     var body: some View {
-        NavigationSplitViewWrapper {
+        NavigationSplitViewWrapper(
+            columnVisibility: $columnVisibility,
+            detailMinimumWidth: xcode == nil ? 0 : InfoPane.minimumWidth
+        ) {
             XcodeListView(selectedXcodeID: $selectedXcodeID, searchText: searchText, category: category, isInstalledOnly: isInstalledOnly, architecture: architecture)
                 .layoutPriority(1)
-                .alert(item: $appState.xcodeBeingConfirmedForUninstallation) { xcode in
-                    Alert(title: Text(String(format: localizeString("Alert.Uninstall.Title"), xcode.description)),
-                          message: Text(appState.usePrivilegedHelperForFileOperations
-                            ? "Alert.Uninstall.PermanentMessage"
-                            : "Alert.Uninstall.Message"),
-                          primaryButton: .destructive(Text("Uninstall"), action: { self.appState.uninstall(xcode: xcode) }),
-                          secondaryButton: .cancel(Text("Cancel")))
+                .alert(
+                    Text(String(format: localizeString("Alert.Uninstall.Title"), appState.xcodeBeingConfirmedForUninstallation?.description ?? "")),
+                    isPresented: $appState.xcodeBeingConfirmedForUninstallation.isNotNil,
+                    presenting: appState.xcodeBeingConfirmedForUninstallation
+                ) { xcode in
+                    let platforms = appState.installedRuntimesUsedOnly(by: xcode)
+                    Button("Uninstall", role: .destructive) { appState.uninstall(xcode: xcode) }
+                    if !platforms.isEmpty {
+                        Button("Alert.Uninstall.WithPlatforms", role: .destructive) {
+                            appState.uninstall(xcode: xcode, removingRuntimes: platforms)
+                        }
+                    }
+                    Button("Cancel", role: .cancel) {}
+                } message: { xcode in
+                    let platforms = appState.installedRuntimesUsedOnly(by: xcode)
+                    let message = appState.usePrivilegedHelperForFileOperations
+                        ? localizeString("Alert.Uninstall.PermanentMessage")
+                        : localizeString("Alert.Uninstall.Message")
+                    if platforms.isEmpty {
+                        Text(verbatim: message)
+                    } else {
+                        let platformNames = platforms.map(\.runtime.visibleIdentifier).joined(separator: ", ")
+                        let platformsMessage = String(format: localizeString("Alert.Uninstall.PlatformsMessage"), platformNames)
+                        Text(verbatim: message + "\n\n" + platformsMessage)
+                    }
                 }
                 .searchable(text: $searchText, placement: .sidebar)
                 .mainToolbar(
                     category: $category,
                     isInstalledOnly: $isInstalledOnly,
                     isShowingInfoPane: $isShowingInfoPane,
-                    architecture: $architecture
+                    architecture: $architecture,
+                    isSidebarCollapsed: columnVisibility == .detailOnly
                 )
         } detail: {
             Group {
@@ -47,6 +71,13 @@ struct MainWindow: View {
             }
             .toolbar {
                 ToolbarItemGroup {
+                    Button {
+                        openWindow(id: "cleanup")
+                    } label: {
+                        Label("Clean Up", systemImage: "externaldrive.badge.minus")
+                    }
+                    .help("Open Clean Up to review storage.")
+
                     Button(action: { appState.presentedSheet = .signIn }, label: {
                         Label {
                             if let authenticatedUserName {
@@ -70,6 +101,9 @@ struct MainWindow: View {
         .emittingError($appState.error, recoveryHandler: { _ in })
         .sheet(item: $appState.presentedSheet) { sheet in
             switch sheet {
+            case .helperRecovery(let recovery):
+                HelperRecoveryView(recovery: recovery)
+                    .environmentObject(appState)
             case .signIn:
                 signInView()
                     .environmentObject(appState)
@@ -170,6 +204,15 @@ struct MainWindow: View {
                     appState.respondToPreparedHelperAction(userConsented: false)
                 }
             )
+        case let .postInstallFailed(xcode):
+            return Alert(
+                title: Text("Alert.PostInstall.OpenXcode.Title"),
+                message: Text(verbatim: String(format: localizeString("Alert.PostInstall.OpenXcode.Message"), xcode.version.appleDescription)),
+                primaryButton: .default(Text("Alert.PostInstall.OpenXcode.Button"), action: {
+                    appState.open(xcode: xcode)
+                }),
+                secondaryButton: .cancel(Text("Done"))
+            )
         case let .generic(title, message):
             return Alert(
                 title: Text(title),
@@ -185,6 +228,32 @@ struct MainWindow: View {
                 message: Text("Alert.Install.AuthError.Message"),
                 primaryButton: .default(
                     Text("SignIn"),
+                    action: {
+                        appState.presentedSheet = .signIn
+                    }
+                ),
+                secondaryButton: .cancel(
+                    Text("Cancel")
+                )
+            )
+        case let .noActiveXcode(runtime, xcode):
+            return .noActiveXcode(appState: appState, runtime: runtime, xcode: xcode, inSettings: false)
+        case let .deletePlatform(runtime):
+            return Alert(
+                title: Text(String(format: localizeString("Alert.DeletePlatform.Title"), runtime.runtime.name)),
+                message: Text("Alert.DeletePlatform.Message"),
+                primaryButton: .destructive(
+                    Text("Alert.DeletePlatform.PrimaryButton"),
+                    action: { appState.confirmDeleteRuntime(runtime: runtime, presentErrorInSettings: false) }
+                ),
+                secondaryButton: .cancel(Text("Cancel"))
+            )
+        case .unauthenticatedDataSource:
+            return Alert(
+                title: Text("Alert.Update.AuthError.Title"),
+                message: Text("Alert.Update.AuthError.Message"),
+                primaryButton: .default(
+                    Text("Login"),
                     action: {
                         appState.presentedSheet = .signIn
                     }
