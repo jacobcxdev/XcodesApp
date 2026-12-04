@@ -433,7 +433,14 @@ for zip_mode in corrupt truncated extra; do
 done
 
 fixture="$(make_fixture unsafe-zip-symlink)"
-expect_failure "release ZIP contains an unsafe symbolic link" run_package "$fixture" "v4.0.4b39" FAKE_UNSAFE_APP_SYMLINK=1
+# Depending on the macOS version, unzip can reject the link before validation.
+if run_package "$fixture" "v4.0.4b39" FAKE_UNSAFE_APP_SYMLINK=1 > "$test_root/failure.log" 2>&1; then
+    fail "Packaging unexpectedly accepted an unsafe ZIP symbolic link"
+fi
+grep -Eq 'release ZIP (contains an unsafe symbolic link|extraction failed)' "$test_root/failure.log" || {
+    sed -n '1,80p' "$test_root/failure.log" >&2
+    fail "Expected ZIP extraction or symbolic link validation to reject the archive"
+}
 assert_no_release "$fixture"
 
 outside_product="$test_root/outside-product"
