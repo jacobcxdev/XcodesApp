@@ -886,6 +886,120 @@ class AppStateTests: XCTestCase {
         )
     }
 
+    func test_Select_HelperFailureOffersTerminalCommand() async throws {
+        let path = try XCTUnwrap(Path("/Applications/Xcode 27's Preview.app"))
+        let xcode = Xcode(version: Version("27.0.0")!, installState: .installed(path), selected: false, icon: nil)
+        subject.helperInstallState = .installed
+        subject.onSelectActionType = .none
+        Current.helper.switchXcodePathAsync = { _ in throw HelperClientError.message("Helper unavailable") }
+
+        subject.select(xcode: xcode, shouldPrepareUserForHelperInstallation: false)
+        let task = try XCTUnwrap(subject.selectTask)
+        await task.value
+
+        guard case let .helperRecovery(recovery) = subject.presentedSheet else {
+            return XCTFail("Expected helper recovery")
+        }
+        XCTAssertEqual(recovery.command, "sudo /usr/bin/xcode-select --switch '/Applications/Xcode 27'\"'\"'s Preview.app'")
+        XCTAssertTrue(recovery.message.contains("Helper unavailable"))
+        XCTAssertNil(subject.error)
+        XCTAssertNil(subject.presentedAlert)
+        XCTAssertNil(subject.selectedXcodePath)
+    }
+
+    func test_Select_HelperInstallFailureOffersTerminalCommand() async throws {
+        let path = try XCTUnwrap(Path("/Applications/Xcode.app"))
+        let xcode = Xcode(version: Version("27.0.0")!, installState: .installed(path), selected: false, icon: nil)
+        subject.helperInstallState = .notInstalled
+        Current.helper.install = { throw HelperClientError.message("Installation failed") }
+
+        subject.select(xcode: xcode, shouldPrepareUserForHelperInstallation: false)
+        let task = try XCTUnwrap(subject.selectTask)
+        await task.value
+
+        guard case let .helperRecovery(recovery) = subject.presentedSheet else {
+            return XCTFail("Expected helper recovery")
+        }
+        XCTAssertEqual(recovery.command, HelperRecovery.selectCommand(path: path.string))
+        XCTAssertTrue(recovery.message.contains("Installation failed"))
+        XCTAssertNil(subject.presentedAlert)
+    }
+
+    func test_PostInstall_HelperFailureOffersOpeningInstalledXcode() async throws {
+        subject.helperInstallState = .installed
+        let xcode = InstalledXcode(path: Path("/Applications/Xcode Preview.app")!, version: Version("27.0.0")!)
+        Current.helper.devToolsSecurityEnableAsync = { throw HelperClientError.message("Helper unavailable") }
+
+        subject.performPostInstallSteps(for: xcode)
+        let task = try XCTUnwrap(subject.postInstallTask)
+        await task.value
+
+        guard case let .postInstallFailed(installedXcode) = subject.presentedAlert else {
+            return XCTFail("Expected an option to open Xcode")
+        }
+        XCTAssertEqual(installedXcode.path, xcode.path)
+        XCTAssertEqual(installedXcode.version, xcode.version)
+        XCTAssertNil(subject.error)
+        XCTAssertNil(subject.presentedSheet)
+    }
+
+    func test_HelperRecovery_QuotedPathRoundTripsThroughShell() throws {
+        let path = "/Applications/Xcode's $(touch /tmp/xcodes-should-not-exist) `whoami` \"Preview\".app"
+        let process = Process()
+        let output = Pipe()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "printf '%s' " + HelperRecovery.quote(path)]
+        process.standardOutput = output
+        try process.run()
+        let result = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        XCTAssertEqual(process.terminationStatus, 0)
+        XCTAssertEqual(String(data: result, encoding: .utf8), path)
+    }
+
+    func test_InstallHelper_RetriesUntilNewlyInstalledHelperAnswers() async throws {
+        subject.helperInstallState = .notInstalled
+        subject.helperInstallRetryDelay = .zero
+        let checks = AppStateTestsCounter()
+        Current.helper.install = { }
+        Current.helper.checkIfLatestHelperIsInstalledAsync = {
+            // launchd hasn't started the helper for the first couple of checks
+            checks.increment() >= 3
+        }
+
+        try await subject.installHelperIfNecessaryAsync()
+
+        XCTAssertEqual(subject.helperInstallState, .installed)
+        XCTAssertEqual(checks.value, 3)
+    }
+
+    func test_InstallHelper_ThrowsWithReasonWhenInstalledHelperIsUnreachable() async throws {
+        subject.helperInstallState = .notInstalled
+        subject.helperInstallRetryDelay = .zero
+        Current.helper.install = { }
+        Current.helper.checkIfLatestHelperIsInstalledAsync = {
+            throw NSError(domain: NSCocoaErrorDomain, code: NSXPCConnectionInvalid)
+        }
+
+        do {
+            try await subject.installHelperIfNecessaryAsync()
+            XCTFail("Expected an unreachable helper to throw")
+        } catch let HelperClientError.unreachableAfterInstall(underlyingError) {
+            XCTAssertEqual((underlyingError as NSError?)?.code, NSXPCConnectionInvalid)
+        }
+        XCTAssertEqual(subject.helperInstallState, .notInstalled)
+    }
+
+    func test_PostInstallStepsError_IncludesUnderlyingReason() {
+        let error = InstallationError.postInstallStepsNotPerformed(
+            version: Version("27.2.0")!,
+            helperInstallState: .notInstalled,
+            reason: HelperClientError.unreachableAfterInstall(underlyingError: nil).localizedDescription
+        )
+
+        XCTAssertTrue(error.errorDescription?.contains(localizeString("HelperClient.error.UnreachableAfterInstall")) == true)
+    }
+
     func test_InstallError_Network401IsUnauthorized() {
         let error = NetworkError.non200StatusCode(statusCode: 401, data: Data())
 
@@ -1419,6 +1533,29 @@ class AppStateTests: XCTestCase {
         XCTAssertEqual(subject.selectedXcodePath, secondPath.string)
     }
 
+    func test_Select_MarksXcodeInstalledSinceLastScanAsSelected() async throws {
+        subject.helperInstallState = .installed
+        let installedPath = try XCTUnwrap(Path("/Applications/Xcode-27.2.0.app"))
+        let version = try XCTUnwrap(Version("27.2.0"))
+        let installedXcode = InstalledXcode(path: installedPath, version: version)
+        let developerPath = (installedPath/"Contents/Developer").string
+        subject.availableXcodes = [
+            AvailableXcode(version: version, url: URL(string: "https://apple.com/xcode.xip")!, filename: "mock.xip", releaseDate: nil)
+        ]
+        subject.allXcodes[0].installState = .installed(installedPath)
+        Current.files.installedXcodes = { _ in [installedXcode] }
+        Current.shell.xcodeSelectPrintPath = {
+            ProcessOutput(status: 0, out: developerPath, err: "")
+        }
+
+        subject.select(xcode: subject.allXcodes[0], shouldPrepareUserForHelperInstallation: false)
+        let selectTask = try XCTUnwrap(subject.selectTask)
+        await selectTask.value
+
+        XCTAssertEqual(subject.allXcodes[0].installState, .installed(installedPath))
+        XCTAssertTrue(subject.allXcodes[0].selected)
+    }
+
     func test_Uninstall_MissingXcodePresentsFileNotFoundError() async throws {
         let missingPath = try XCTUnwrap(Path("/Applications/Xcode-Missing.app"))
         let xcode = Xcode(version: Version("15.0.0")!, installState: .installed(missingPath), selected: false, icon: nil)
@@ -1524,6 +1661,37 @@ class AppStateTests: XCTestCase {
         await uninstallTask.value
 
         XCTAssertEqual(subject.allXcodes[0].installState, .notInstalled)
+    }
+
+    func test_Uninstall_DoesNotShowRemovedXcodeAsInstalledAgain() async throws {
+        let installedPath = try XCTUnwrap(Path("/Applications/Xcode-0.0.0.app"))
+        let version = try XCTUnwrap(Version("0.0.0"))
+        let installedXcode = InstalledXcode(path: installedPath, version: version)
+        subject.availableXcodes = [
+            AvailableXcode(version: version, url: URL(string: "https://apple.com/xcode.xip")!, filename: "mock.xip", releaseDate: nil)
+        ]
+        Current.files.installedXcodes = { _ in [installedXcode] }
+        await subject.updateInstalledXcodesAsync()
+        Current.files.installedXcodes = { _ in [] }
+        Current.shell.xcodeSelectPrintPath = {
+            ProcessOutput(status: 0, out: "", err: "")
+        }
+
+        let allXcodeInstallStates = try await recordAllXcodeInstallStates {
+            subject.uninstall(xcode: subject.allXcodes[0])
+            let uninstallTask = try XCTUnwrap(subject.uninstallTask)
+            await uninstallTask.value
+        }
+
+        XCTAssertEqual(
+            allXcodeInstallStates,
+            [
+                [XcodeInstallState.installed(installedPath)],
+                [.uninstalling(installedPath)],
+                [.notInstalled],
+                [.notInstalled]
+            ]
+        )
     }
 
     func test_Signout_RemovesCookiesFromDownloadSession() throws {
@@ -2115,6 +2283,22 @@ class AppStateTests: XCTestCase {
         XCTAssertEqual(subject.authenticationState, expectedState)
     }
 
+    func test_SignIn_NetworkFailurePreservesSavedCredentials() async throws {
+        let removedCredentials = TestLockedBox<[String]>([])
+        Current.keychain.remove = { key in removedCredentials.withValue { $0.append(key) } }
+        Current.defaults.removeObject = { key in removedCredentials.withValue { $0.append(key) } }
+        Current.network.authenticationStateAsync = { _, _ in throw URLError(.timedOut) }
+
+        do {
+            _ = try await subject.signInAsync(username: "jane@example.com", password: "password")
+            XCTFail("Expected authentication to fail")
+        } catch {
+            XCTAssertNotNil(subject.authError)
+        }
+
+        XCTAssertTrue(removedCredentials.read { $0.isEmpty })
+    }
+
     func test_RestoreAuthenticationState_ValidatesSessionWithoutSavedUsername() async throws {
         let didValidate = TestLockedBox(false)
         Current.network.validateSessionAsync = {
@@ -2702,6 +2886,125 @@ class AppStateTests: XCTestCase {
         )
     }
 
+    func test_Install_CachedAEAWithExperimentalUnxipEnabled() async throws {
+        guard let fixturePath = ProcessInfo.processInfo.environment["XCODES_AEA_FIXTURE"] else {
+            throw XCTSkip("Set XCODES_AEA_FIXTURE to an Apple Xcode AEA archive to run this smoke test.")
+        }
+        let fixture = URL(fileURLWithPath: fixturePath)
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Xcodes-AEA-test-\(UUID())", isDirectory: true)
+        let cache = root.appendingPathComponent("Archive Cache", isDirectory: true)
+        let destination = root.appendingPathComponent("Install Destination", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+
+        let version = try XCTUnwrap(Version(xcodeVersion: "27.3 beta"))
+        let archive = cache.appendingPathComponent("Xcode-\(version).aea")
+        try FileManager.default.copyItem(at: fixture, to: archive)
+        let xcode = AvailableXcode(
+            version: version,
+            url: URL(string: "https://developer.apple.com/Xcode_27.3_beta.aea")!,
+            filename: fixture.lastPathComponent,
+            releaseDate: nil
+        )
+
+        Current.defaults.string = { key in
+            switch key {
+            case "localPath": cache.path
+            case "installPath": destination.path
+            default: nil
+            }
+        }
+        Current.files = Files(trashItem: { url in
+            try FileManager.default.removeItem(at: url)
+            return url
+        })
+        Current.network.downloadTaskAsync = { _, _, _ in
+            XCTFail("The app should reuse the cached AEA")
+            return (Progress(), Task { throw URLError(.resourceUnavailable) })
+        }
+        Current.shell.unxip = { _, _ in throw XcodesKitError("AEA must bypass xip") }
+        Current.shell.unxipExperiment = { _, _ in throw XcodesKitError("AEA must bypass experimental unxip") }
+        Current.shell.spctlAssess = XcodesShell().spctlAssess
+        Current.shell.codesignVerify = XcodesShell().codesignVerify
+        subject.unxipExperiment = true
+        subject.helperInstallState = .installed
+
+        let installed = try await subject.installAsync(.version(xcode), downloader: .urlSession, attemptNumber: 0)
+        let expected = destination.appendingPathComponent("Xcode-\(version.descriptionWithoutBuildMetadata).app")
+        XCTAssertEqual(installed.path.string, expected.path)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: expected.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: fixture.path))
+    }
+
+    func test_Install_DownloadedAEAUsingURLSession() async throws {
+        try await installFromArchiveSmokeServer(format: "aea", downloader: .urlSession)
+    }
+
+    func test_Install_DownloadedXIPUsingAria2() async throws {
+        try await installFromArchiveSmokeServer(format: "xip", downloader: .aria2)
+    }
+
+    private func installFromArchiveSmokeServer(format: String, downloader: Downloader) async throws {
+        let environment = ProcessInfo.processInfo.environment
+        guard let server = environment["XCODES_ARCHIVE_SMOKE_URL"].flatMap(URL.init(string:)),
+              server.scheme == "http", server.host == "127.0.0.1" else {
+            throw XCTSkip("Set XCODES_ARCHIVE_SMOKE_URL to the loopback fixture server for this smoke test.")
+        }
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent("Xcodes-Download-test-\(UUID())", isDirectory: true)
+        let cache = root.appendingPathComponent("Archive Cache", isDirectory: true)
+        let destination = root.appendingPathComponent("Install Destination", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: destination, withIntermediateDirectories: false)
+
+        let version = try XCTUnwrap(Version(xcodeVersion: "27.3 beta"))
+        let filename = "Xcode_27.3_beta.\(format)"
+        let url = server.appendingPathComponent("app/\(filename)")
+        let archive = cache.appendingPathComponent("Xcode-\(version).\(url.pathExtension)")
+        let xcode = AvailableXcode(version: version, url: url, filename: filename, releaseDate: nil)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: archive.path))
+
+        Current.defaults.string = { key in
+            switch key {
+            case "localPath": cache.path
+            case "installPath": destination.path
+            default: nil
+            }
+        }
+        Current.files = Files(trashItem: { url in
+            XCTAssertEqual(url.path, archive.path)
+            try FileManager.default.removeItem(at: url)
+            return url
+        })
+        Current.network = Network(session: URLSession(configuration: .ephemeral), validateSessionAsync: { .unauthenticated })
+        if url.pathExtension == "aea" {
+            Current.shell.unxip = { _, _ in throw XcodesKitError("AEA must bypass xip") }
+            Current.shell.unxipExperiment = { _, _ in throw XcodesKitError("AEA must bypass experimental unxip") }
+        } else {
+            Current.shell.unxip = Shell().unxip
+        }
+        Current.shell.spctlAssess = XcodesShell().spctlAssess
+        Current.shell.codesignVerify = XcodesShell().codesignVerify
+        subject.unxipExperiment = url.pathExtension == "aea"
+        subject.helperInstallState = .installed
+
+        let expectedApp = destination.appendingPathComponent("Xcode-\(version.descriptionWithoutBuildMetadata).app")
+        let expectDamagedXIP = url.pathExtension == "xip" && environment["XCODES_ARCHIVE_SMOKE_EXPECT_DAMAGED_XIP"] == "1"
+        do {
+            let installed = try await subject.installAsync(.version(xcode), downloader: downloader, attemptNumber: 0)
+            XCTAssertFalse(expectDamagedXIP, "Expected the damaged XIP to be rejected")
+            XCTAssertEqual(installed.path.string, expectedApp.path)
+            XCTAssertEqual(installed.version.buildMetadataIdentifiers, ["27C5020n"])
+            XCTAssertFalse(FileManager.default.fileExists(atPath: archive.path))
+        } catch let error as InstallationError {
+            guard expectDamagedXIP, case let .damagedXIP(rejectedArchive) = error else { throw error }
+            XCTAssertEqual(rejectedArchive.path, archive.path)
+            XCTAssertFalse(FileManager.default.fileExists(atPath: expectedApp.path))
+        }
+    }
+
     func test_Install_NotEnoughFreeSpace() async throws {
         Current.shell.unxip = { _, _ in
             throw ProcessExecutionError(
@@ -2773,5 +3076,21 @@ private extension HTTPCookie {
             .secure: "TRUE",
             .expires: Date.distantFuture
         ]))
+    }
+}
+
+private final class AppStateTestsCounter: @unchecked Sendable {
+    private let lock = NSLock()
+    private var count = 0
+
+    var value: Int {
+        lock.withLock { count }
+    }
+
+    func increment() -> Int {
+        lock.withLock {
+            count += 1
+            return count
+        }
     }
 }

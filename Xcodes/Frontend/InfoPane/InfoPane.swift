@@ -5,6 +5,9 @@ import SwiftUI
 import Version
 
 struct InfoPane: View {
+    static let minimumWidth: CGFloat = 300
+    private static let expandedWidth: CGFloat = 608
+
     let xcode: Xcode
 
     var body: some View {
@@ -24,6 +27,7 @@ struct InfoPane: View {
             }
         }
         .contentMargins(10, for: .scrollContent)
+        .navigationSplitViewColumnWidth(min: Self.minimumWidth, ideal: Self.expandedWidth)
     }
 
     private var primaryColumn: some View {
@@ -31,10 +35,17 @@ struct InfoPane: View {
             VStack(spacing: 5) {
                 HStack {
                     IconView(xcode: xcode)
-                    Text(verbatim: "Xcode \(xcode.description) \(xcode.version.buildMetadataIdentifiersDisplay)")
-                        .font(.title)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .textSelection(.enabled)
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text(verbatim: "Xcode \(xcode.description)")
+                            .font(.title)
+                        if !xcode.version.buildMetadataIdentifiers.isEmpty {
+                            Text(verbatim: xcode.version.buildMetadataIdentifiers.joined(separator: " "))
+                                .font(.subheadline.monospaced())
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .textSelection(.enabled)
                 }
                 InfoPaneControls(xcode: xcode)
             }

@@ -2,7 +2,7 @@
 
 The easiest way to install and switch between multiple versions of Xcode.
 
-This repository is a maintained fork of [XcodesOrg/XcodesApp](https://github.com/XcodesOrg/XcodesApp). Fork history includes upstream release `v4.1.1b41`. It keeps the visible `Xcodes.app` name and workflow as a drop-in replacement while using fork-owned bundle, helper, update, signing, and release identities.
+This repository is a maintained fork of [XcodesOrg/XcodesApp](https://github.com/XcodesOrg/XcodesApp). Fork history includes upstream release `v4.2.1b43`. It keeps the visible `Xcodes.app` name and workflow as a drop-in replacement while using fork-owned bundle, helper, update, signing, and release identities.
 
 If you need a command-line tool, see the upstream [`xcodes`](https://github.com/XcodesOrg/xcodes) project.
 
@@ -21,6 +21,8 @@ If you need a command-line tool, see the upstream [`xcodes`](https://github.com/
 - Supports Apple silicon and universal Xcode variants.
 - Supports Apple Account and security-key authentication where Apple requires sign-in.
 - Supports stable and prerelease update channels through Sparkle.
+- Reviews and removes eligible developer files, caches, and simulator storage in Clean Up.
+- Installs Xcode from Apple’s `.aea` archives on macOS versions that provide `archiveutil extractXcodeAEA`.
 
 The optional unxip experiment builds on [saagarjha/unxip](https://github.com/saagarjha/unxip). It can reduce extraction time, at the cost of higher memory use on some systems.
 
@@ -97,6 +99,7 @@ The upstream README named these localisation contributors. This fork preserves t
 | Catalan | [@ferranabello](https://github.com/ferranabello) |
 | Greek | [@alladinian](https://github.com/alladinian) |
 | Thai | [@neetrath](https://github.com/neetrath) |
+| Swedish | [@dhindrik](https://github.com/dhindrik) |
 
 ## Upstream and credits
 

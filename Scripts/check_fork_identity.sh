@@ -154,7 +154,7 @@ done
 require_literal "maintained fork" "$readme"
 require_literal "[JacobCXDev](https://github.com/jacobcxdev) maintains this fork" "$readme"
 # shellcheck disable=SC2016 # Markdown backticks are literal README content.
-require_literal 'upstream release `v4.1.1b41`' "$readme"
+require_literal 'upstream release `v4.2.1b43`' "$readme"
 require_literal "https://github.com/XcodesOrg/XcodesApp" "$readme"
 require_literal "git clone https://github.com/jacobcxdev/XcodesApp.git" "$readme"
 require_literal "https://github.com/jacobcxdev/XcodesApp/releases/latest" "$readme"

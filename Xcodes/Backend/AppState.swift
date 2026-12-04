@@ -147,6 +147,7 @@ enum PreferenceKey: String {
     case hideSupportXcodes
     case xcodeListArchitectures
     case enableGroupedXcodeList
+    case showTags
     case expandedMajorXcodeVersions
     case expandedMinorXcodeVersions
     case usePrivilegeHelperForFileOperations
@@ -228,7 +229,10 @@ class AppState: ObservableObject {
     @Published var authenticationState: AuthenticationState = .unauthenticated
     @Published var availableXcodes: [AvailableXcode] = [] {
         willSet {
-            if Self.newlyAvailableXcodes(oldXcodes: availableXcodes, newXcodes: newValue).isEmpty == false {
+            if isChangingDataSource {
+                // The sources identify releases differently, so everything would look new.
+                isChangingDataSource = false
+            } else if !Self.newlyAvailableXcodes(oldXcodes: availableXcodes, newXcodes: newValue).isEmpty {
                 Current.notificationManager.scheduleNotification(title: localizeString("Notification.NewXcodeVersion.Title"), body: localizeString("Notification.NewXcodeVersion.Body"), category: .normal)
             }
             updateAllXcodes(
@@ -268,6 +272,13 @@ class AppState: ObservableObject {
     @Published var updateTask: Task<Void, Never>?
     var updateTaskID: UUID?
     var isUpdating: Bool { updateTask != nil }
+    /// Whether `updateTask` fetches available Xcodes, as opposed to only rescanning installed ones.
+    var updateTaskIsFullRefresh = false
+    /// The available Xcode list is always refreshed once per launch, regardless of cache age.
+    var hasRefreshedAvailableXcodesThisLaunch = false
+    /// Set while refreshing after a data source change, so the new list isn't announced as new versions
+    var isChangingDataSource = false
+    @Published var showHelperSettings = false
     @Published var presentedSheet: XcodesSheet? = nil
     @Published var isProcessingAuthRequest = false
     @Published private(set) var isRestoringAuthenticationState = false
@@ -282,6 +293,8 @@ class AppState: ObservableObject {
     @Published var presentedAlert: XcodesAlert?
     @Published var presentedPlatformAlert: XcodesPlatformAlert?
     @Published var helperInstallState: HelperInstallState = .notInstalled
+    /// Delay between attempts to reach a newly installed helper
+    var helperInstallRetryDelay: Duration = .milliseconds(500)
     /// Whether the user is being prepared for the helper installation alert with an explanation.
     /// This closure will be performed after the user chooses whether or not to proceed.
     @Published var isPreparingUserForActionRequiringHelper: ((Bool) -> Void)?
@@ -376,6 +389,12 @@ class AppState: ObservableObject {
         }
     }
 
+    @Published var showTags = true {
+        didSet {
+            Current.defaults.set(showTags, forKey: PreferenceKey.showTags.rawValue)
+        }
+    }
+
     // MARK: - Runtimes
 
     @Published var downloadableRuntimes: [DownloadableRuntime] = []
@@ -400,6 +419,7 @@ class AppState: ObservableObject {
     internal var helperInstallTaskID: UUID?
     internal var postInstallTask: Task<Void, Never>?
     internal var postInstallTaskID: UUID?
+    internal var selectedXcodeRefreshTask: Task<Void, Never>?
     private var helperStatusTask: Task<Void, Never>?
     internal var selectTask: Task<Void, Never>?
     internal var selectTaskID: UUID?
@@ -482,6 +502,7 @@ class AppState: ObservableObject {
         terminateAfterLastWindowClosed = Current.defaults.bool(forKey: "terminateAfterLastWindowClosed") ?? false
         enableGroupedXcodeList = Current.defaults.get(forKey: PreferenceKey.enableGroupedXcodeList.rawValue) as? Bool ?? true
         usePrivilegedHelperForFileOperations = Current.defaults.bool(forKey: PreferenceKey.usePrivilegeHelperForFileOperations.rawValue) ?? false
+        showTags = Current.defaults.get(forKey: PreferenceKey.showTags.rawValue) as? Bool ?? true
     }
 
     // MARK: Timer
@@ -804,7 +825,7 @@ class AppState: ObservableObject {
             handleAuthenticationFlowSuccess()
             return authenticationState
         } catch {
-            if authenticationRequestID == requestID, reportsErrors {
+            if !(error is CancellationError), authenticationRequestID == requestID, reportsErrors {
                 handleAuthenticationFlowFailure(error)
             }
             throw error
@@ -822,8 +843,12 @@ class AppState: ObservableObject {
                     authenticationTaskID = nil
                 }
             }
+            let wasAuthenticated = isAuthenticated
             do {
                 try await operation()
+                if !wasAuthenticated, isAuthenticated {
+                    refreshAfterSignIn()
+                }
             } catch is CancellationError {
             } catch {
                 // performAuthenticationRequest owns auth error presentation.
@@ -846,6 +871,17 @@ class AppState: ObservableObject {
         authenticationState = .unauthenticated
     }
 
+    private var isAuthenticated: Bool {
+        if case .authenticated = authenticationState { return true }
+        return false
+    }
+
+    /// Signing in unlocks the Apple data source, so restart any refresh that ran without a session.
+    private func refreshAfterSignIn() {
+        guard !isTesting else { return }
+        update(restartingInFlightUpdate: dataSource == .apple)
+    }
+
     func signOut() {
         cancelAuthentication()
         clearLoginCredentials()
@@ -860,6 +896,18 @@ class AppState: ObservableObject {
         signInIfNeededTask?.cancel()
         signInIfNeededTask = nil
         signInIfNeededTaskID = nil
+    }
+
+    func presentHelperRecovery(title: String, error: Error, command: String, message: String? = nil) {
+        self.error = nil
+        presentedAlert = nil
+        presentedSheet = .helperRecovery(HelperRecovery(title: title, message: message ?? error.legibleLocalizedDescription, command: command))
+    }
+
+    func presentPostInstallRecovery(for xcode: InstalledXcode) {
+        error = nil
+        presentedSheet = nil
+        presentedAlert = .postInstallFailed(xcode: xcode)
     }
 
     // MARK: - Helper
@@ -913,15 +961,41 @@ class AppState: ObservableObject {
             try Task.checkCancellation()
             try await Current.helper.install()
             try Task.checkCancellation()
-            await checkIfHelperIsInstalled()
+            // launchd starts a newly blessed helper asynchronously, so give it a moment to answer.
+            let connectionError = await checkIfHelperIsInstalled(attempts: 5)
+            try Task.checkCancellation()
+            guard helperInstallState == .installed else {
+                throw HelperClientError.unreachableAfterInstall(underlyingError: connectionError)
+            }
         }
     }
 
-    private func checkIfHelperIsInstalled() async {
+    /// Asks the helper for its version, retrying up to `attempts` times.
+    /// - Returns: The last connection error, if the helper couldn't be reached.
+    @discardableResult
+    private func checkIfHelperIsInstalled(attempts: Int = 1) async -> Error? {
         helperInstallState = .unknown
 
-        let installed = (try? await Current.helper.checkIfLatestHelperIsInstalledAsync()) ?? false
-        helperInstallState = installed ? .installed : .notInstalled
+        var lastError: Error?
+        for attempt in 1...max(1, attempts) {
+            do {
+                let isInstalled = try await Current.helper.checkIfLatestHelperIsInstalledAsync()
+                guard !Task.isCancelled else { return nil }
+                if isInstalled {
+                    helperInstallState = .installed
+                    return nil
+                }
+                lastError = nil
+            } catch {
+                lastError = error
+            }
+            guard !Task.isCancelled else { return nil }
+            if attempt < attempts {
+                try? await Task.sleep(for: helperInstallRetryDelay)
+            }
+        }
+        helperInstallState = .notInstalled
+        return lastError
     }
 
     @discardableResult
@@ -1096,8 +1170,8 @@ class AppState: ObservableObject {
                 try Task.checkCancellation()
                 try await uninstallXcodeAsync(path: installedXcodePath)
                 try Task.checkCancellation()
-                await updateSelectedXcodePathAsync()
                 await updateInstalledXcodesAsync()
+                await updateSelectedXcodePathAsync()
             } catch is CancellationError {
                 if uninstallTaskID == taskID || uninstallXcodeID != xcode.id,
                    let index = allXcodes.firstIndex(where: { $0.id == xcode.id }) {
@@ -1110,8 +1184,12 @@ class AppState: ObservableObject {
                     allXcodes[index].installState = .installed(installedXcodePath)
                 }
                 guard uninstallTaskID == taskID else { return }
-                self.error = error
-                self.presentedAlert = .generic(title: localizeString("Alert.Uninstall.Error.Title"), message: error.legibleLocalizedDescription)
+                if Current.helper.usePrivilegedHelperForFileOperations && !(error is FileError) {
+                    presentHelperRecovery(title: localizeString("Alert.Uninstall.Error.Title"), error: error, command: "sudo /bin/rm -rf " + HelperRecovery.quote(installedXcodePath.string))
+                } else {
+                    self.error = error
+                    self.presentedAlert = .generic(title: localizeString("Alert.Uninstall.Error.Title"), message: error.legibleLocalizedDescription)
+                }
             }
         }
     }
@@ -1162,8 +1240,8 @@ class AppState: ObservableObject {
                     selectTaskID = nil
                 }
             }
+            var installedXcodePath = installedXcodePath
             do {
-                var installedXcodePath = installedXcodePath
                 try await installHelperIfNecessaryAsync()
                 try Task.checkCancellation()
 
@@ -1175,6 +1253,7 @@ class AppState: ObservableObject {
                 try Task.checkCancellation()
                 try await Current.helper.switchXcodePathAsync(installedXcodePath.string)
                 try Task.checkCancellation()
+                await updateInstalledXcodesAsync()
                 await updateSelectedXcodePathAsync()
                 if
                     onSelectActionType != .rename,
@@ -1184,8 +1263,8 @@ class AppState: ObservableObject {
                 }
             } catch is CancellationError {
             } catch {
-                self.error = error
-                self.presentedAlert = .generic(title: localizeString("Alert.Select.Error.Title"), message: error.legibleLocalizedDescription)
+                guard selectTaskID == taskID else { return }
+                presentHelperRecovery(title: localizeString("Alert.Select.Error.Title"), error: error, command: HelperRecovery.selectCommand(path: installedXcodePath.string))
             }
         }
     }
@@ -1203,6 +1282,12 @@ class AppState: ObservableObject {
             Logger.appState.error("\(xcode.id.version) is not installed")
             return
         }
+    }
+
+    func open(xcode: InstalledXcode) {
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.allowsRunningApplicationSubstitution = false
+        NSWorkspace.shared.openApplication(at: xcode.path.url, configuration: configuration)
     }
 
     func copyPath(xcode: Xcode, pasteboard: NSPasteboard = .general) {
@@ -1268,10 +1353,13 @@ class AppState: ObservableObject {
         } catch {
             Logger.appState.error("Unable to create symbolic Link")
             self.error = error
-            let message = error as? XcodeSelectionFilesystemError == .destinationExistsAndIsNotSymlink(destinationPath)
-                ? localizeString("Alert.SymLink.Message")
-                : error.legibleLocalizedDescription
-            self.presentedAlert = .generic(title: localizeString("Alert.SymLink.Title"), message: message)
+            let destinationOccupied = error as? XcodeSelectionFilesystemError == .destinationExistsAndIsNotSymlink(destinationPath)
+            let message = destinationOccupied ? localizeString("Alert.SymLink.Message") : error.legibleLocalizedDescription
+            if Current.helper.usePrivilegedHelperForFileOperations, !destinationOccupied {
+                presentHelperRecovery(title: localizeString("Alert.SymLink.Title"), error: error, command: HelperRecovery.symlinkCommand(source: installedXcodePath.string, destination: destinationPath.string), message: message)
+            } else {
+                self.presentedAlert = .generic(title: localizeString("Alert.SymLink.Title"), message: message)
+            }
         }
     }
 
@@ -1306,8 +1394,18 @@ class AppState: ObservableObject {
         } catch {
             Logger.appState.error("Unable to create rename Xcode.app back to original")
             self.error = error
-            // TODO UPDATE MY ERROR STRING
-            self.presentedAlert = .generic(title: localizeString("Alert.SymLink.Title"), message: error.legibleLocalizedDescription)
+            if Current.helper.usePrivilegedHelperForFileOperations {
+                let destination = (Path.installDirectory/"Xcode.app").string
+                var commands: [String] = []
+                if let originalXcode = Current.files.installedXcode(destination: Path.installDirectory/"Xcode.app") {
+                    commands.append(HelperRecovery.moveCommand(source: destination, destination: (Path.installDirectory/"Xcode-\(originalXcode.version.descriptionWithoutBuildMetadata).app").string))
+                }
+                commands.append(HelperRecovery.moveCommand(source: installedXcodePath.string, destination: destination))
+                commands.append(HelperRecovery.selectCommand(path: destination))
+                presentHelperRecovery(title: localizeString("Alert.Select.Error.Title"), error: error, command: commands.joined(separator: " &&\n"))
+            } else {
+                self.presentedAlert = .generic(title: localizeString("Alert.SymLink.Title"), message: error.legibleLocalizedDescription)
+            }
         }
         return nil
     }
@@ -1323,7 +1421,11 @@ class AppState: ObservableObject {
         )
 
         self.allXcodes = items.map { item in
-            Xcode(item, icon: item.installedPath.map { NSWorkspace.shared.icon(forFile: $0.string) })
+            Xcode(
+                item,
+                icon: item.installedPath.map { NSWorkspace.shared.icon(forFile: $0.string) },
+                installedSDKBuilds: item.installedPath.map { InstalledSDKBuilds.builds(forXcodeAt: $0, version: item.version) } ?? []
+            )
         }
     }
 
@@ -1335,6 +1437,7 @@ class AppState: ObservableObject {
             files.installedXcodes(installDirectory)
         }.value
 
+        guard !Task.isCancelled else { return installedXcodes }
         self.installedXcodes = installedXcodes
         if recomposeAllXcodes {
             updateAllXcodes(
@@ -1401,6 +1504,8 @@ class AppState: ObservableObject {
             self.error = presentedError
             self.presentedAlert = .unauthenticated
 
+        } else if let failure = error as? HelperFileOperationError {
+            presentHelperRecovery(title: localizeString("Alert.Install.Error.Title"), error: failure.underlyingError, command: failure.command)
         } else if error as? AuthenticationError != .invalidSession {
             self.error = presentedError
             self.presentedAlert = .generic(title: localizeString("Alert.Install.Error.Title"), message: presentedError.legibleLocalizedDescription)

@@ -4,62 +4,88 @@ import Version
 import XcodesKit
 
 struct XcodeListViewRow: View {
-    let xcode: Xcode
-    let appState: AppState
-    let latestReleaseForSelectedPrerelease: Xcode?
+    enum Style {
+        /// Standalone rows include the Xcode icon.
+        case flat
+        /// Rows under a version group rely on the group's icon.
+        case grouped
+    }
 
-    init(xcode: Xcode, appState: AppState, latestReleaseForSelectedPrerelease: Xcode? = nil) {
+    let xcode: Xcode
+    @ObservedObject var appState: AppState
+    let latestReleaseForSelectedPrerelease: Xcode?
+    let style: Style
+    let isLatestRelease: Bool
+
+    init(xcode: Xcode, appState: AppState, latestReleaseForSelectedPrerelease: Xcode? = nil, style: Style = .flat, isLatestRelease: Bool = false) {
         self.xcode = xcode
         self.appState = appState
         self.latestReleaseForSelectedPrerelease = latestReleaseForSelectedPrerelease
+        self.style = style
+        self.isLatestRelease = isLatestRelease
+    }
+
+    private var title: String {
+        // Tags carry the prerelease name in either layout; keep it in the title when tags are hidden.
+        guard appState.showTags else { return xcode.description }
+        let version = xcode.version
+        return Version(major: version.major, minor: version.minor, patch: version.patch).appleDescription
+    }
+
+    /// Secondary line: the build and either the install path or current step.
+    private var caption: String? {
+        var parts: [String] = xcode.version.buildMetadataIdentifiers
+        switch xcode.installState {
+        case let .installed(path):
+            parts.append(path.string)
+        case let .installing(installationStep):
+            parts.append(installationStep.message)
+        case .uninstalling:
+            parts.append(String(localized: "Uninstalling"))
+        case .notInstalled:
+            break
+        }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
     }
 
     var body: some View {
-        HStack {
-            appIconView(for: xcode)
-                .accessibilityHidden(true)
+        HStack(spacing: 8) {
+            // Rows under a version group rely on the group's icon
+            if style == .flat {
+                appIconView(for: xcode)
+                    .accessibilityHidden(true)
+            }
 
             VStack(alignment: .leading) {
-                HStack {
+                // The version must never truncate; when space is tight, drop the small symbols first
+                ViewThatFits(in: .horizontal) {
+                    titleLine(showsSymbols: true)
+                    titleLine(showsSymbols: false)
                     Text(verbatim: xcode.description)
                         .font(.body)
                         .lineLimit(2)
                         .fixedSize(horizontal: false, vertical: true)
-                        .help("\(xcode.description) \(xcode.version.buildMetadataIdentifiersDisplay)")
-
-                    if !xcode.identicalBuildsForCurrentVariant.isEmpty {
-                        Image(systemName: "square.fill.on.square.fill")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .accessibility(label: Text("IdenticalBuilds"))
-                            .accessibility(value: Text(xcode.identicalBuildsForCurrentVariant.map(\.version.appleDescription).joined(separator: ", ")))
-                            .help("IdenticalBuilds.help")
-                    }
-                    
-                    if xcode.architectures?.isAppleSilicon ?? false {
-                        Image(systemName: "cpu")
-                            .font(.subheadline)
-                            .foregroundColor(.secondary)
-                            .accessibility(label: Text("Apple Silicon"))
-                            .help("Apple Silicon")
-                    }
+                        .treeGuideTitle()
                 }
 
-                if case let .installed(path) = xcode.installState {
-                    Text(verbatim: path.string)
+                if let caption {
+                    Text(verbatim: caption)
                         .font(.caption)
-                        .foregroundColor(.secondary)
+                        .foregroundStyle(.secondary)
                         .lineLimit(1)
                         .truncationMode(.middle)
-                        .help(path.string)
+                        .help(caption)
                 }
             }
+            .frame(minWidth: 0, maxWidth: .infinity, alignment: .leading)
 
-            Spacer()
-
-            selectControl(for: xcode)
-                .padding(.trailing, 4)
-            installControl(for: xcode)
+            HStack(spacing: 8) {
+                selectControl(for: xcode)
+                installControl(for: xcode)
+                    // Same column width as the Install/Open buttons, so the progress ring lines up with them
+                    .frame(minWidth: 67)
+            }
+            .fixedSize()
         }
         .padding(.vertical, 4)
         .contextMenu {
@@ -96,6 +122,47 @@ struct XcodeListViewRow: View {
         }
     }
 
+    private func titleLine(showsSymbols: Bool) -> some View {
+        HStack {
+            Text(verbatim: title)
+                .font(.body)
+                .fixedSize()
+                .treeGuideTitle()
+                .help("\(xcode.description) \(xcode.version.buildMetadataIdentifiersDisplay)")
+
+            if appState.showTags {
+                if let prereleaseTag = ReleaseTagView(prereleaseOf: xcode.version) {
+                    prereleaseTag
+                }
+                if isLatestRelease {
+                    ReleaseTagView.latest
+                }
+                if xcode.selected {
+                    ReleaseTagView.active
+                }
+            }
+
+            if showsSymbols {
+                if !xcode.identicalBuildsForCurrentVariant.isEmpty {
+                    Image(systemName: "square.fill.on.square.fill")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .accessibility(label: Text("IdenticalBuilds"))
+                        .accessibility(value: Text(xcode.identicalBuildsForCurrentVariant.map(\.version.appleDescription).joined(separator: ", ")))
+                        .help("IdenticalBuilds.help")
+                }
+
+                if xcode.architectures?.isAppleSilicon ?? false {
+                    Image(systemName: "cpu")
+                        .font(.subheadline)
+                        .foregroundStyle(.secondary)
+                        .accessibility(label: Text("Apple Silicon"))
+                        .help("Apple Silicon")
+                }
+            }
+        }
+    }
+
     @ViewBuilder
     func appIconView(for xcode: Xcode) -> some View {
         if let icon = xcode.icon {
@@ -106,7 +173,7 @@ struct XcodeListViewRow: View {
             Image(xcode.version.isPrerelease ? "xcode-beta" : "xcode")
                 .resizable()
                 .frame(width: 32, height: 32)
-                .opacity(0.2)
+                .opacity(0.5)
         }
     }
 
